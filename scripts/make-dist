@@ -1,0 +1,44 @@
+#!/bin/sh
+#
+# Copyright 2026 Finley Burns
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     https://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+set -eu
+
+version=$(sed -n 's/^VERSION[[:space:]]*=[[:space:]]*"\([^"]*\)"/\1/p' bin/imgconvert)
+[ -n "$version" ] || {
+  printf 'Could not read version from bin/imgconvert\n' >&2
+  exit 1
+}
+
+dist_dir=dist/imgconvert-$version
+archive=dist/imgconvert-$version.tar.gz
+
+rm -rf "$dist_dir"
+mkdir -p "$dist_dir/bin" "$dist_dir/tests" "$dist_dir/scripts" "$dist_dir/packaging/homebrew"
+cp bin/imgconvert "$dist_dir/bin/"
+cp tests/test_imgconvert.sh "$dist_dir/tests/"
+cp scripts/make-dist scripts/render-homebrew-formula "$dist_dir/scripts/"
+cp packaging/homebrew/imgconvert.rb.in "$dist_dir/packaging/homebrew/"
+cp CHANGELOG.md CONTRIBUTING.md LICENSE Makefile NOTICE pyrightconfig.json README.md SECURITY.md THIRD_PARTY_NOTICES.md "$dist_dir/"
+
+tar -czf "$archive" -C dist "imgconvert-$version"
+rm -rf "$dist_dir"
+
+printf '%s\n' "$archive"
+if command -v shasum >/dev/null 2>&1; then
+  shasum -a 256 "$archive"
+else
+  sha256sum "$archive"
+fi

@@ -1,0 +1,6 @@
+{
+  "include": ["bin/imgconvert"],
+  "pythonPlatform": "All",
+  "pythonVersion": "3.10",
+  "typeCheckingMode": "strict"
+}

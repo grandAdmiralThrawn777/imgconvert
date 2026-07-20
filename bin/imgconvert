@@ -1,0 +1,340 @@
+#!/usr/bin/env python3
+#
+# Copyright 2026 Finley Burns
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     https://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+"""Convert local raster images without uploading them anywhere."""
+
+from __future__ import annotations
+
+import argparse
+import functools
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+VERSION = "0.1.0"
+
+FORMAT_CODERS = {
+    "avif": "AVIF",
+    "bmp": "BMP",
+    "gif": "GIF",
+    "heic": "HEIC",
+    "heif": "HEIC",
+    "ico": "ICO",
+    "jpeg": "JPEG",
+    "jpg": "JPEG",
+    "png": "PNG",
+    "tif": "TIFF",
+    "tiff": "TIFF",
+    "webp": "WEBP",
+}
+
+DEFAULT_SUFFIX = {
+    "jpeg": ".jpg",
+    "jpg": ".jpg",
+    "tif": ".tiff",
+    "tiff": ".tiff",
+}
+
+SEQUENCE_CODERS = {"GIF", "TIFF", "WEBP"}
+
+
+def parse_args() -> argparse.Namespace:
+    parser = argparse.ArgumentParser(
+        description="Convert local image files without a network request or upload."
+    )
+    parser.add_argument("images", nargs="+", type=Path, help="Input image file(s).")
+    parser.add_argument(
+        "-t",
+        "--to",
+        "--format",
+        required=True,
+        help="Output format, for example png, jpg, webp, heic, tiff, or gif.",
+    )
+    parser.add_argument(
+        "-o",
+        "--output",
+        help=(
+            "Output file for one input, or output directory for multiple inputs. "
+            "Defaults beside each input using the requested extension."
+        ),
+    )
+    parser.add_argument(
+        "-f",
+        "--force",
+        "--overwrite",
+        action="store_true",
+        help="Replace existing output files.",
+    )
+    parser.add_argument(
+        "-q",
+        "--quality",
+        type=int,
+        default=90,
+        help="Quality for lossy formats (1-100, default: 90).",
+    )
+    parser.add_argument(
+        "--background",
+        default="white",
+        help="Background used when converting transparent images to JPEG.",
+    )
+    parser.add_argument(
+        "--strip-metadata",
+        action="store_true",
+        help="Remove EXIF, XMP, IPTC, comments, and other optional profiles.",
+    )
+    parser.add_argument(
+        "--backend",
+        choices=("auto", "magick"),
+        default="auto",
+        help="Conversion backend (the secure package uses ImageMagick).",
+    )
+    parser.add_argument(
+        "-V", "--version", action="version", version=f"imgconvert {VERSION}"
+    )
+    return parser.parse_args()
+
+
+def normalize_format(value: str) -> str:
+    image_format = value.lower().lstrip(".")
+    if image_format == "jpe":
+        image_format = "jpg"
+    if image_format not in FORMAT_CODERS:
+        choices = ", ".join(sorted(FORMAT_CODERS))
+        raise SystemExit(
+            f"Unsupported output format '{value}'. Choose one of: {choices}"
+        )
+    return image_format
+
+
+def suffix_for(image_format: str) -> str:
+    return DEFAULT_SUFFIX.get(image_format, f".{image_format}")
+
+
+def coder_for_path(path: Path) -> str:
+    extension = path.suffix.lower().lstrip(".")
+    if extension == "jpe":
+        extension = "jpg"
+    try:
+        return FORMAT_CODERS[extension]
+    except KeyError as exc:
+        raise RuntimeError(
+            f"Unsupported input extension '{path.suffix or '(none)'}': {path}"
+        ) from exc
+
+
+def resolve_input(path: Path) -> Path:
+    try:
+        source = path.expanduser().resolve(strict=True)
+    except FileNotFoundError as exc:
+        raise SystemExit(f"Input does not exist: {path}") from exc
+    if not source.is_file():
+        raise SystemExit(f"Input must be a local regular file: {source}")
+    try:
+        coder_for_path(source)
+    except RuntimeError as exc:
+        raise SystemExit(str(exc)) from exc
+    return source
+
+
+def output_path(
+    source: Path, output: str | None, image_format: str, multiple: bool
+) -> Path:
+    if output is None:
+        return source.with_suffix(suffix_for(image_format))
+
+    requested = Path(output).expanduser()
+    if not requested.is_absolute():
+        requested = Path.cwd() / requested
+
+    directory_hint = output.endswith(("/", "\\"))
+    if multiple or requested.is_dir() or directory_hint:
+        return requested / f"{source.stem}{suffix_for(image_format)}"
+    return requested
+
+
+def prepare_output(source: Path, output: Path, force: bool) -> Path:
+    output = output.expanduser()
+    if not output.is_absolute():
+        output = Path.cwd() / output
+
+    output.parent.mkdir(parents=True, exist_ok=True)
+    output = output.parent.resolve(strict=True) / output.name
+
+    if source == output:
+        raise SystemExit("Output path must differ from the input path.")
+    if output.is_dir():
+        raise SystemExit(f"Output is a directory: {output}")
+    if (output.exists() or output.is_symlink()) and not force:
+        raise SystemExit(f"Output already exists: {output} (use --force to replace)")
+    return output
+
+
+@functools.lru_cache(maxsize=1)
+def imagemagick_command() -> str:
+    for name in ("magick", "convert"):
+        executable = shutil.which(name)
+        if not executable:
+            continue
+        try:
+            version = subprocess.run(  # noqa: S603 - resolved local executable, no shell
+                [executable, "-version"],
+                check=True,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                text=True,
+                timeout=5,
+            ).stdout
+        except (subprocess.CalledProcessError, subprocess.TimeoutExpired):
+            continue
+        if "ImageMagick" in version:
+            return executable
+    raise RuntimeError(
+        "ImageMagick is required (on macOS, install it with: brew install imagemagick)"
+    )
+
+
+def run_magick(
+    source: Path,
+    output: Path,
+    image_format: str,
+    quality: int,
+    background: str,
+    strip_metadata: bool,
+    force: bool,
+) -> None:
+    magick = imagemagick_command()
+
+    input_coder = coder_for_path(source)
+    output_coder = FORMAT_CODERS[image_format]
+
+    # Keeping the conversion directory beside the destination makes the final
+    # hard-link/replace atomic and ensures scratch data stays mode 0700.
+    with tempfile.TemporaryDirectory(
+        prefix=".imgconvert-", dir=output.parent
+    ) as temp_dir:
+        private_dir = Path(temp_dir)
+        scratch_dir = private_dir / "scratch"
+        scratch_dir.mkdir(mode=0o700)
+        temporary_output = private_dir / f"converted{suffix_for(image_format)}"
+
+        input_spec = f"{input_coder}:{source}"
+        if output_coder not in SEQUENCE_CODERS:
+            input_spec += "[0]"
+
+        command = [magick, input_spec]
+        if output_coder == "JPEG":
+            command.extend(
+                ["-background", background, "-alpha", "remove", "-alpha", "off"]
+            )
+        if strip_metadata:
+            # Bake EXIF orientation into the pixels before deleting it. Clearing
+            # the in-memory orientation also prevents PNG's optional orNT chunk.
+            command.extend(["-auto-orient", "-orient", "Undefined", "-strip"])
+            if output_coder == "PNG":
+                command.extend(["-define", "png:exclude-chunk=all"])
+        command.extend(["-quality", str(quality), f"{output_coder}:{temporary_output}"])
+
+        environment = os.environ.copy()
+        environment["MAGICK_TEMPORARY_PATH"] = str(scratch_dir)
+        try:
+            subprocess.run(  # noqa: S603 - fixed argv structure, no shell
+                command,
+                check=True,
+                capture_output=True,
+                text=True,
+                env=environment,
+            )
+        except subprocess.CalledProcessError as exc:
+            detail = exc.stderr.strip() or exc.stdout.strip() or str(exc)
+            raise RuntimeError(detail) from exc
+
+        if not temporary_output.is_file() or temporary_output.stat().st_size == 0:
+            raise RuntimeError("Converted output was not created.")
+
+        if force:
+            os.replace(temporary_output, output)
+        else:
+            # A hard link is an atomic no-overwrite operation on macOS/Linux.
+            # The temporary output is on the same filesystem as the target.
+            try:
+                os.link(temporary_output, output)
+            except FileExistsError as exc:
+                raise RuntimeError(
+                    "Output appeared during conversion; refusing to replace it: "
+                    f"{output}"
+                ) from exc
+            temporary_output.unlink()
+
+
+def main() -> int:
+    args = parse_args()
+    image_format = normalize_format(args.to)
+    if not 1 <= args.quality <= 100:
+        raise SystemExit("--quality must be between 1 and 100.")
+
+    # New output files and all conversion scratch data are private by default.
+    os.umask(0o077)
+
+    sources = [resolve_input(path) for path in args.images]
+    output_arg: str | None = args.output
+    if len(sources) > 1 and output_arg is not None:
+        requested_output = Path(output_arg).expanduser()
+        directory_hint = output_arg.endswith(("/", "\\"))
+        if (
+            requested_output.suffix
+            and not requested_output.is_dir()
+            and not directory_hint
+        ):
+            raise SystemExit(
+                "--output must be a directory when converting multiple files."
+            )
+
+    failures = 0
+    for source in sources:
+        target = prepare_output(
+            source,
+            output_path(source, output_arg, image_format, len(sources) > 1),
+            args.force,
+        )
+        try:
+            run_magick(
+                source,
+                target,
+                image_format,
+                args.quality,
+                args.background,
+                args.strip_metadata,
+                args.force,
+            )
+        except RuntimeError as exc:
+            failures += 1
+            print(f"Failed: {source}: {exc}", file=sys.stderr)
+            continue
+
+        suffix = " (metadata stripped)" if args.strip_metadata else ""
+        print(f"{source} -> {target}{suffix}")
+
+    return 1 if failures else 0
+
+
+if __name__ == "__main__":
+    try:
+        raise SystemExit(main())
+    except KeyboardInterrupt:
+        print("Interrupted.", file=sys.stderr)
+        raise SystemExit(130) from None

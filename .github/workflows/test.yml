@@ -1,0 +1,48 @@
+name: test
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  static-analysis:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+      - name: Install Ruff
+        run: python3 -m pip install --disable-pip-version-check ruff==0.15.22
+      - name: Check Python formatting and lint
+        run: |
+          ruff check --select E,F,I,UP,B,SIM,PERF,RUF,S bin/imgconvert
+          ruff format --check bin/imgconvert
+      - name: Check Python types
+        run: npx --yes pyright@1.1.411 --project pyrightconfig.json
+      - name: Check shell scripts
+        run: shellcheck tests/test_imgconvert.sh scripts/make-dist scripts/render-homebrew-formula
+
+  portable-shell:
+    strategy:
+      matrix:
+        os: [macos-latest, ubuntu-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v6
+      - name: Validate shell syntax
+        run: sh -n tests/test_imgconvert.sh scripts/make-dist scripts/render-homebrew-formula
+      - name: Validate Python syntax
+        run: python3 -m py_compile bin/imgconvert
+      - name: Run tests
+        run: make test
+
+  windows-smoke:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v6
+      - name: Check Windows entry point
+        run: |
+          py -3 bin/imgconvert --version
+          py -3 bin/imgconvert --help
