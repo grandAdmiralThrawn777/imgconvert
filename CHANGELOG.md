@@ -7,6 +7,20 @@ and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
 
 ## [Unreleased]
 
+### Changed
+
+- Homebrew packaging now uses Python 3.15. CI explicitly tests Python 3.10
+  and 3.15 on macOS/Linux and Python 3.15 for the Windows entry point.
+
+### Added
+
+- Optional `--optimize` mode that tries a slower, format-aware encoding and
+  keeps it only when it reduces the output size, using a conservative quality
+  default of 85 for lossy formats unless an explicit quality is supplied.
+- Optional `--max-size` limit with decimal and binary units, automatic
+  highest-fitting quality selection for lossy formats, and strict refusal to
+  emit an oversized lossless output.
+
 ## [0.1.0] - 2026-07-20
 
 ### Added

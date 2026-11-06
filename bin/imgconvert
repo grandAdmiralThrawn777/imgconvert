@@ -20,10 +20,13 @@ from __future__ import annotations
 import argparse
 import functools
 import os
+import re
 import shutil
 import subprocess
 import sys
 import tempfile
+from dataclasses import dataclass
+from decimal import Decimal
 from pathlib import Path
 
 VERSION = "0.1.0"
@@ -51,6 +54,48 @@ DEFAULT_SUFFIX = {
 }
 
 SEQUENCE_CODERS = {"GIF", "TIFF", "WEBP"}
+LOSSY_CODERS = {"AVIF", "HEIC", "JPEG", "WEBP"}
+
+SIZE_PATTERN = re.compile(
+    r"^\s*(\d+(?:\.\d+)?)\s*(B|KB|MB|GB|KIB|MIB|GIB)?\s*$",
+    re.IGNORECASE,
+)
+SIZE_MULTIPLIERS = {
+    "B": 1,
+    "KB": 1000,
+    "MB": 1000**2,
+    "GB": 1000**3,
+    "KIB": 1024,
+    "MIB": 1024**2,
+    "GIB": 1024**3,
+}
+
+
+@dataclass(frozen=True)
+class SizeLimit:
+    bytes: int
+    label: str
+
+
+@dataclass(frozen=True)
+class ConversionResult:
+    standard_size: int
+    selected_size: int
+    selected_quality: int
+
+
+def parse_size_limit(value: str) -> SizeLimit:
+    match = SIZE_PATTERN.fullmatch(value)
+    if not match:
+        raise argparse.ArgumentTypeError(
+            "size must look like 500KB, 10MB, 1.5GiB, or a number of bytes"
+        )
+
+    unit = (match.group(2) or "B").upper()
+    size = int(Decimal(match.group(1)) * SIZE_MULTIPLIERS[unit])
+    if size < 1:
+        raise argparse.ArgumentTypeError("size must be at least 1 byte")
+    return SizeLimit(bytes=size, label=value.strip())
 
 
 def parse_args() -> argparse.Namespace:
@@ -84,8 +129,7 @@ def parse_args() -> argparse.Namespace:
         "-q",
         "--quality",
         type=int,
-        default=90,
-        help="Quality for lossy formats (1-100, default: 90).",
+        help=("Quality for lossy formats (1-100; default: 90, or 85 with --optimize)."),
     )
     parser.add_argument(
         "--background",
@@ -96,6 +140,23 @@ def parse_args() -> argparse.Namespace:
         "--strip-metadata",
         action="store_true",
         help="Remove EXIF, XMP, IPTC, comments, and other optional profiles.",
+    )
+    parser.add_argument(
+        "--optimize",
+        action="store_true",
+        help=(
+            "Try a slower, format-aware encoding and keep it only when it is "
+            "smaller. Never resizes the image."
+        ),
+    )
+    parser.add_argument(
+        "--max-size",
+        type=parse_size_limit,
+        metavar="SIZE",
+        help=(
+            "Maximum output size, for example 500KB, 10MB, or 2MiB. For lossy "
+            "formats, selects the highest quality that fits without resizing."
+        ),
     )
     parser.add_argument(
         "--backend",
@@ -208,15 +269,66 @@ def imagemagick_command() -> str:
     )
 
 
+def optimization_options(output_coder: str) -> list[str]:
+    """Return slower encoder settings that do not lower requested quality."""
+    if output_coder == "JPEG":
+        # Progressive scans often reduce JPEG overhead. They encode the same
+        # quantized coefficients and do not change the requested quality.
+        return ["-interlace", "JPEG"]
+    if output_coder == "PNG":
+        # PNG filtering and compression affect encoding only, not pixel values.
+        return [
+            "-define",
+            "png:compression-level=9",
+            "-define",
+            "png:compression-filter=5",
+        ]
+    if output_coder == "WEBP":
+        # Method 6 spends more CPU searching for an efficient encoding at the
+        # same quality; the default ImageMagick/libwebp method is 4.
+        return ["-define", "webp:method=6"]
+    if output_coder in {"AVIF", "HEIC"}:
+        # libheif speed 0 is its slowest, most compression-focused mode.
+        return ["-define", "heic:speed=0"]
+    if output_coder == "TIFF":
+        return ["-compress", "Zip"]
+    if output_coder == "GIF":
+        # Coalescing first gives the frame optimizer complete displayed frames
+        # from which to reconstruct equivalent, smaller frame deltas.
+        return ["-coalesce", "-layers", "Optimize"]
+    if output_coder == "BMP":
+        return ["-compress", "RLE"]
+    if output_coder == "ICO":
+        return ["-compress", "Zip"]
+    return []
+
+
+def run_command(command: list[str], environment: dict[str, str]) -> None:
+    try:
+        subprocess.run(  # noqa: S603 - fixed argv structure, no shell
+            command,
+            check=True,
+            capture_output=True,
+            text=True,
+            env=environment,
+        )
+    except subprocess.CalledProcessError as exc:
+        detail = exc.stderr.strip() or exc.stdout.strip() or str(exc)
+        raise RuntimeError(detail) from exc
+
+
 def run_magick(
     source: Path,
     output: Path,
     image_format: str,
     quality: int,
+    optimized_quality: int,
     background: str,
     strip_metadata: bool,
+    optimize: bool,
+    max_size: int | None,
     force: bool,
-) -> None:
+) -> ConversionResult | None:
     magick = imagemagick_command()
 
     input_coder = coder_for_path(source)
@@ -231,61 +343,197 @@ def run_magick(
         scratch_dir = private_dir / "scratch"
         scratch_dir.mkdir(mode=0o700)
         temporary_output = private_dir / f"converted{suffix_for(image_format)}"
+        optimized_output = private_dir / f"optimized{suffix_for(image_format)}"
 
         input_spec = f"{input_coder}:{source}"
         if output_coder not in SEQUENCE_CODERS:
             input_spec += "[0]"
 
-        command = [magick, input_spec]
+        command_prefix = [magick, input_spec]
         if output_coder == "JPEG":
-            command.extend(
+            command_prefix.extend(
                 ["-background", background, "-alpha", "remove", "-alpha", "off"]
             )
         if strip_metadata:
             # Bake EXIF orientation into the pixels before deleting it. Clearing
             # the in-memory orientation also prevents PNG's optional orNT chunk.
-            command.extend(["-auto-orient", "-orient", "Undefined", "-strip"])
+            command_prefix.extend(["-auto-orient", "-orient", "Undefined", "-strip"])
             if output_coder == "PNG":
-                command.extend(["-define", "png:exclude-chunk=all"])
-        command.extend(["-quality", str(quality), f"{output_coder}:{temporary_output}"])
+                command_prefix.extend(["-define", "png:exclude-chunk=all"])
 
         environment = os.environ.copy()
         environment["MAGICK_TEMPORARY_PATH"] = str(scratch_dir)
-        try:
-            subprocess.run(  # noqa: S603 - fixed argv structure, no shell
-                command,
-                check=True,
-                capture_output=True,
-                text=True,
-                env=environment,
-            )
-        except subprocess.CalledProcessError as exc:
-            detail = exc.stderr.strip() or exc.stdout.strip() or str(exc)
-            raise RuntimeError(detail) from exc
+        standard_command = [
+            *command_prefix,
+            "-quality",
+            str(quality),
+            f"{output_coder}:{temporary_output}",
+        ]
+        run_command(standard_command, environment)
 
         if not temporary_output.is_file() or temporary_output.stat().st_size == 0:
             raise RuntimeError("Converted output was not created.")
 
+        standard_size = temporary_output.stat().st_size
+        selected_output = temporary_output
+        selected_size = standard_size
+        selected_quality = quality
+
+        def encode_optimized_candidate(
+            candidate_output: Path,
+            candidate_quality: int,
+            fallback_to_standard: bool = False,
+        ) -> int | None:
+            optimized_command = (
+                command_prefix
+                + optimization_options(output_coder)
+                + [
+                    "-quality",
+                    str(candidate_quality),
+                    f"{output_coder}:{candidate_output}",
+                ]
+            )
+            try:
+                run_command(optimized_command, environment)
+            except RuntimeError:
+                if not fallback_to_standard:
+                    return None
+                candidate_output.unlink(missing_ok=True)
+                fallback_command = [
+                    *command_prefix,
+                    "-quality",
+                    str(candidate_quality),
+                    f"{output_coder}:{candidate_output}",
+                ]
+                try:
+                    run_command(fallback_command, environment)
+                except RuntimeError:
+                    return None
+
+            if not candidate_output.is_file():
+                return None
+            candidate_size = candidate_output.stat().st_size
+            return candidate_size if candidate_size > 0 else None
+
+        if optimize:
+            candidate_size = encode_optimized_candidate(
+                optimized_output, optimized_quality
+            )
+            if candidate_size is not None and candidate_size < selected_size:
+                selected_output = optimized_output
+                selected_size = candidate_size
+                selected_quality = optimized_quality
+
+        if max_size is not None and selected_size > max_size:
+            # When --max-size is used without --optimize, first spend more
+            # encoder effort at the original quality before lowering it.
+            if not optimize:
+                same_quality_output = private_dir / (
+                    f"quality-{quality}{suffix_for(image_format)}"
+                )
+                candidate_size = encode_optimized_candidate(
+                    same_quality_output, quality
+                )
+                if candidate_size is not None and candidate_size < selected_size:
+                    selected_output = same_quality_output
+                    selected_size = candidate_size
+
+            if selected_size > max_size and output_coder not in LOSSY_CODERS:
+                raise RuntimeError(
+                    f"cannot meet the {format_byte_count(max_size)} limit with "
+                    f"lossless {output_coder} compression; choose JPEG, WebP, "
+                    "AVIF, or HEIC, or allow a larger maximum"
+                )
+
+            # File size is normally monotonic with lossy quality. Find the
+            # highest quality under the cap with a bounded binary search, and
+            # verify the actual encoded byte count before selecting it.
+            if selected_size > max_size:
+                low = 1
+                high = selected_quality - 1
+                best_output: Path | None = None
+                best_size: int | None = None
+                best_quality: int | None = None
+                while low <= high:
+                    candidate_quality = (low + high) // 2
+                    candidate_output = private_dir / (
+                        f"quality-{candidate_quality}{suffix_for(image_format)}"
+                    )
+                    candidate_size = encode_optimized_candidate(
+                        candidate_output,
+                        candidate_quality,
+                        fallback_to_standard=True,
+                    )
+                    if candidate_size is not None and candidate_size <= max_size:
+                        best_output = candidate_output
+                        best_size = candidate_size
+                        best_quality = candidate_quality
+                        low = candidate_quality + 1
+                    else:
+                        high = candidate_quality - 1
+
+                if (
+                    best_output is not None
+                    and best_size is not None
+                    and best_quality is not None
+                ):
+                    selected_output = best_output
+                    selected_size = best_size
+                    selected_quality = best_quality
+
+            if selected_size > max_size:
+                raise RuntimeError(
+                    f"cannot meet the {format_byte_count(max_size)} limit even "
+                    "at quality 1 without resizing; choose a larger maximum"
+                )
+
         if force:
-            os.replace(temporary_output, output)
+            os.replace(selected_output, output)
         else:
             # A hard link is an atomic no-overwrite operation on macOS/Linux.
             # The temporary output is on the same filesystem as the target.
             try:
-                os.link(temporary_output, output)
+                os.link(selected_output, output)
             except FileExistsError as exc:
                 raise RuntimeError(
                     "Output appeared during conversion; refusing to replace it: "
                     f"{output}"
                 ) from exc
-            temporary_output.unlink()
+            selected_output.unlink()
+
+        if optimize or max_size is not None:
+            return ConversionResult(
+                standard_size=standard_size,
+                selected_size=selected_size,
+                selected_quality=selected_quality,
+            )
+        return None
+
+
+def format_byte_count(size: int) -> str:
+    if size < 1024:
+        return f"{size} B"
+    if size < 1024 * 1024:
+        return f"{size / 1024:.1f} KiB"
+    return f"{size / (1024 * 1024):.1f} MiB"
 
 
 def main() -> int:
     args = parse_args()
     image_format = normalize_format(args.to)
-    if not 1 <= args.quality <= 100:
+    if args.quality is not None and not 1 <= args.quality <= 100:
         raise SystemExit("--quality must be between 1 and 100.")
+    quality = args.quality if args.quality is not None else 90
+    optimized_quality = quality
+    if (
+        args.optimize
+        and args.quality is None
+        and FORMAT_CODERS[image_format] in LOSSY_CODERS
+    ):
+        # 85 is a conservative visual-quality default that avoids the large
+        # size jump many encoders make at 90 (for example, JPEG stops chroma
+        # subsampling at quality 90 in ImageMagick).
+        optimized_quality = 85
 
     # New output files and all conversion scratch data are private by default.
     os.umask(0o077)
@@ -312,13 +560,16 @@ def main() -> int:
             args.force,
         )
         try:
-            run_magick(
+            optimization_result = run_magick(
                 source,
                 target,
                 image_format,
-                args.quality,
+                quality,
+                optimized_quality,
                 args.background,
                 args.strip_metadata,
+                args.optimize,
+                args.max_size.bytes if args.max_size is not None else None,
                 args.force,
             )
         except RuntimeError as exc:
@@ -326,7 +577,28 @@ def main() -> int:
             print(f"Failed: {source}: {exc}", file=sys.stderr)
             continue
 
-        suffix = " (metadata stripped)" if args.strip_metadata else ""
+        notes: list[str] = []
+        if args.strip_metadata:
+            notes.append("metadata stripped")
+        if optimization_result is not None:
+            saved = (
+                optimization_result.standard_size - optimization_result.selected_size
+            )
+            if args.optimize and saved:
+                percentage = saved / optimization_result.standard_size * 100
+                notes.append(
+                    f"optimized: saved {format_byte_count(saved)} ({percentage:.1f}%)"
+                )
+            elif args.optimize:
+                notes.append("optimized: standard encoding was already smallest")
+            if args.max_size is not None:
+                notes.append(
+                    "max-size: "
+                    f"{format_byte_count(optimization_result.selected_size)} / "
+                    f"{args.max_size.label}; quality "
+                    f"{optimization_result.selected_quality}"
+                )
+        suffix = f" ({'; '.join(notes)})" if notes else ""
         print(f"{source} -> {target}{suffix}")
 
     return 1 if failures else 0

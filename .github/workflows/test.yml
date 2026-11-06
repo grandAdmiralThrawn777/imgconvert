@@ -24,13 +24,18 @@ jobs:
       - name: Check shell scripts
         run: shellcheck tests/test_imgconvert.sh scripts/make-dist scripts/render-homebrew-formula
 
-  portable-shell:
+  python-compatibility:
     strategy:
+      fail-fast: false
       matrix:
         os: [macos-latest, ubuntu-latest]
+        python: ["3.10", "3.15"]
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v6
+      - uses: actions/setup-python@v6
+        with:
+          python-version: ${{ matrix.python }}
       - name: Validate shell syntax
         run: sh -n tests/test_imgconvert.sh scripts/make-dist scripts/render-homebrew-formula
       - name: Validate Python syntax
@@ -42,7 +47,10 @@ jobs:
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v6
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.15"
       - name: Check Windows entry point
         run: |
-          py -3 bin/imgconvert --version
-          py -3 bin/imgconvert --help
+          python bin/imgconvert --version
+          python bin/imgconvert --help

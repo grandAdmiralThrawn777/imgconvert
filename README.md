@@ -12,6 +12,8 @@ local-only interface around it.
 - macOS and Linux support
 - JPEG, PNG, WebP, AVIF, HEIC/HEIF, TIFF, GIF, BMP, and ICO
 - Explicit `--strip-metadata` privacy option
+- Automatic, visually conservative `--optimize` mode
+- Optional maximum output size with `--max-size`
 - Local regular files only; URL and pseudo-protocol inputs are rejected
 - Private temporary storage and mode-0600 output files
 - Safe-by-default refusal to overwrite existing files
@@ -23,7 +25,7 @@ local-only interface around it.
 Until a public release URL and tap exist:
 
 ```sh
-brew install imagemagick python@3.14
+brew install imagemagick python@3.15
 make install PREFIX="$(brew --prefix)"
 ```
 
@@ -47,12 +49,17 @@ ImageMagick 7's `magick` command is preferred. On Linux, the `convert` command
 from ImageMagick 6 is also supported for distributions that have not moved to
 ImageMagick 7. Format availability still depends on how ImageMagick was built.
 
+Python 3.10 and newer are supported, including Python 3.15. CI tests both
+Python 3.10 and 3.15 on macOS and Linux; the Homebrew formula uses Python 3.15.
+
 ## Use
 
 ```sh
 imgconvert input.png --to jpg
 imgconvert sensitive.heic --to png --output sanitized.png --strip-metadata
 imgconvert photo.tiff -t webp -q 90
+imgconvert large.png -t png --optimize
+imgconvert upload.png -t webp --max-size 10MB
 imgconvert one.png two.png -t avif -o converted/ --strip-metadata
 ```
 
@@ -62,6 +69,25 @@ for the full command reference.
 
 Multi-frame images remain multi-frame when the output is GIF, WebP, or TIFF.
 For single-image output formats, the first frame or page is converted.
+
+`--optimize` tries both the standard conversion and a slower, format-aware
+encoding, then keeps the smaller file. It never resizes the image. When no
+quality is supplied, lossy formats use a visually conservative quality of 85
+for the optimized candidate instead of the normal default of 90; pass
+`--quality` to choose your own threshold. An explicitly requested quality is
+never lowered. For lossless formats such as PNG and TIFF, optimization changes
+only the compression method. Because the normal result is retained whenever it
+is smaller, optimization cannot increase the output file size. Metadata is
+preserved unless `--strip-metadata` is also supplied.
+
+`--max-size` accepts decimal units (`KB`, `MB`, `GB`), binary units (`KiB`,
+`MiB`, `GiB`), or a raw byte count. If the normal lossy output exceeds the
+limit, `imgconvert` tries the more efficient encoder settings and searches for
+the highest quality from 1 through the normal/requested quality that actually
+fits. The dimensions are never changed. If a lossless PNG, TIFF, GIF, BMP, or
+ICO cannot meet the limit through lossless compression alone, conversion fails
+without creating an oversized output. `--max-size` can be combined with
+`--optimize`, `--quality`, and `--strip-metadata`.
 
 Metadata is not stripped unless `--strip-metadata` is present. The option
 removes EXIF (including GPS/camera fields), XMP, IPTC, comments, color profiles,

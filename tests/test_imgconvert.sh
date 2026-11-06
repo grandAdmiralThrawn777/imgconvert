@@ -35,9 +35,30 @@ if [ "${1:-}" = "-version" ]; then
 fi
 : "${MAGICK_TEST_LOG:?}"
 printf '%s\n' "$@" >"$MAGICK_TEST_LOG"
-for last do :; done
+quality=
+previous=
+for argument do
+  if [ "$previous" = "-quality" ]; then
+    quality=$argument
+  fi
+  previous=$argument
+  last=$argument
+done
 output=${last#*:}
-printf 'fake image bytes' >"$output"
+if [ "${MAGICK_TEST_SIZE_BY_QUALITY:-}" = 1 ]; then
+  dd if=/dev/zero of="$output" bs=1 count="$quality" 2>/dev/null
+  exit 0
+fi
+if [ "${MAGICK_TEST_FAIL_OPTIMIZE:-}" = 1 ] && \
+    grep -F -- 'png:compression-level=9' "$MAGICK_TEST_LOG" >/dev/null; then
+  printf 'x' >"$output"
+  exit 1
+fi
+if grep -F -- 'png:compression-level=9' "$MAGICK_TEST_LOG" >/dev/null; then
+  printf 'opt' >"$output"
+else
+  printf 'fake image bytes' >"$output"
+fi
 EOF
 chmod +x "$fake_bin/magick"
 
@@ -82,6 +103,57 @@ output2=$test_root/result.webp
 assert_contains "-quality" "$MAGICK_TEST_LOG"
 assert_contains "87" "$MAGICK_TEST_LOG"
 assert_not_contains "-strip" "$MAGICK_TEST_LOG"
+
+optimized_output=$test_root/optimized.png
+"$project_root/bin/imgconvert" "$input" -t png -o "$optimized_output" \
+  --optimize >"$test_root/optimized.txt"
+assert_contains "png:compression-level=9" "$MAGICK_TEST_LOG"
+assert_contains "png:compression-filter=5" "$MAGICK_TEST_LOG"
+assert_contains "-quality" "$MAGICK_TEST_LOG"
+assert_contains "90" "$MAGICK_TEST_LOG"
+assert_not_contains "-resize" "$MAGICK_TEST_LOG"
+assert_contains "optimized: saved" "$test_root/optimized.txt"
+[ "$(wc -c <"$optimized_output" | tr -d ' ')" = 3 ] || \
+  fail "smaller optimized candidate was not selected"
+
+"$project_root/bin/imgconvert" "$input" -t webp \
+  -o "$test_root/auto-quality.webp" --optimize >/dev/null
+assert_contains "webp:method=6" "$MAGICK_TEST_LOG"
+assert_contains "85" "$MAGICK_TEST_LOG"
+
+MAGICK_TEST_FAIL_OPTIMIZE=1 \
+  "$project_root/bin/imgconvert" "$input" -t png \
+  -o "$test_root/optimizer-fallback.png" --optimize >/dev/null
+[ "$(wc -c <"$test_root/optimizer-fallback.png" | tr -d ' ')" = 16 ] || \
+  fail "partial output from a failed optimizer was selected"
+
+MAGICK_TEST_SIZE_BY_QUALITY=1 \
+  "$project_root/bin/imgconvert" "$input" -t webp \
+  -o "$test_root/max-size.webp" --max-size 50B >"$test_root/max-size.txt"
+[ "$(wc -c <"$test_root/max-size.webp" | tr -d ' ')" = 50 ] || \
+  fail "maximum-size search did not select the highest fitting quality"
+assert_contains "max-size: 50 B / 50B; quality 50" "$test_root/max-size.txt"
+assert_not_contains "-resize" "$MAGICK_TEST_LOG"
+
+MAGICK_TEST_SIZE_BY_QUALITY=1 \
+  "$project_root/bin/imgconvert" "$input" -t webp \
+  -o "$test_root/already-small.webp" --max-size 100B \
+  >"$test_root/already-small.txt"
+[ "$(wc -c <"$test_root/already-small.webp" | tr -d ' ')" = 90 ] || \
+  fail "quality was lowered even though the standard output fit the maximum"
+assert_contains "quality 90" "$test_root/already-small.txt"
+
+if "$project_root/bin/imgconvert" "$input" -t png \
+    -o "$test_root/impossible.png" --max-size 2B >/dev/null 2>&1; then
+  fail "impossible lossless maximum size was accepted"
+fi
+[ ! -e "$test_root/impossible.png" ] || \
+  fail "an oversized lossless output was left behind"
+
+if "$project_root/bin/imgconvert" "$input" -t webp \
+    -o "$test_root/invalid-size.webp" --max-size ten >/dev/null 2>&1; then
+  fail "invalid maximum size was accepted"
+fi
 
 if "$project_root/bin/imgconvert" "$input" -t webp -o "$output2" >/dev/null 2>&1; then
   fail "existing output was overwritten without --overwrite"
