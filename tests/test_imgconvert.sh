@@ -221,7 +221,7 @@ batch_dir="$test_root/batch"
 assert_not_contains "[0]" "$MAGICK_TEST_LOG"
 
 "$project_root/bin/imgconvert" --version >"$test_root/version.txt"
-assert_contains "imgconvert 0.2.0" "$test_root/version.txt"
+assert_contains "imgconvert 0.3.0" "$test_root/version.txt"
 
 mode=$(stat -c "%a" "$output" 2>/dev/null || stat -f "%Lp" "$output")
 [ "$mode" = 600 ] || fail "expected private output permissions, got $mode"
