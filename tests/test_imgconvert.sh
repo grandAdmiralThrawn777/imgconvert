@@ -62,6 +62,9 @@ fi
 EOF
 chmod +x "$fake_bin/magick"
 
+original_path=$PATH
+python=$(command -v python3)
+ln -s "$python" "$fake_bin/python3"
 PATH=$fake_bin:/usr/bin:/bin
 export PATH
 MAGICK_TEST_LOG=$test_root/magick.log
@@ -181,14 +184,82 @@ batch_dir="$test_root/batch"
 assert_not_contains "[0]" "$MAGICK_TEST_LOG"
 
 "$project_root/bin/imgconvert" --version >"$test_root/version.txt"
-assert_contains "imgconvert 0.1.0" "$test_root/version.txt"
+assert_contains "imgconvert 0.2.0" "$test_root/version.txt"
 
-mode=$(stat -f '%Lp' "$output" 2>/dev/null || stat -c '%a' "$output")
-[ "$mode" = 600 ] || fail "expected private output permissions, got $mode"
+python3 - "$output" <<'PY'
+import stat
+import sys
+from pathlib import Path
+
+mode = stat.S_IMODE(Path(sys.argv[1]).stat().st_mode)
+assert mode == 0o600, f"expected private output permissions, got {mode:o}"
+PY
 
 # Linux distributions with ImageMagick 6 expose `convert` instead of `magick`.
 mv "$fake_bin/magick" "$fake_bin/convert"
 "$project_root/bin/imgconvert" "$input" -t ico -o "$test_root/fallback.ico" >/dev/null
 [ -s "$test_root/fallback.ico" ] || fail "ImageMagick 6 command fallback failed"
+
+if [ "${IMGCONVERT_TEST_REAL:-0}" = 1 ]; then
+  PATH=$original_path
+  magick=$(command -v magick || command -v convert)
+  source=$test_root/pixels.png
+  redacted=$test_root/redacted.png
+  report=$test_root/redacted.txt
+  "$magick" -size 6x5 xc:none -fill red -draw 'rectangle 0,0 4,3' \
+    -set comment 'private text' "$source"
+  "$project_root/bin/imgconvert" "$source" -t png -o "$redacted" \
+    --redact 2x2+1+1 --redact 1x1+5+4 --redact 1x2+4+2 --optimize --sha256 >"$report"
+  "$magick" "$redacted" -depth 8 rgba:"$test_root/redacted.rgba"
+  "$magick" "$redacted" -format '%c' info: >"$test_root/comment.txt"
+  [ ! -s "$test_root/comment.txt" ] || fail "redacted output retained the comment"
+  python3 - "$redacted" "$report" "$test_root/redacted.rgba" <<'PY'
+import hashlib
+import sys
+from pathlib import Path
+
+image, report, rgba = map(Path, sys.argv[1:])
+pixels = bytearray()
+for y in range(5):
+    for x in range(6):
+        if (1 <= x <= 2 and 1 <= y <= 2) or (x, y) == (5, 4) or (x == 4 and 2 <= y <= 3):
+            pixels.extend((0, 0, 0, 255))
+        elif x <= 4 and y <= 3:
+            pixels.extend((255, 0, 0, 255))
+        else:
+            pixels.extend((0, 0, 0, 0))
+assert rgba.read_bytes() == pixels, "unexpected pixels inside or outside the redactions"
+assert f"SHA-256: {hashlib.sha256(image.read_bytes()).hexdigest()}" in report.read_text()
+PY
+
+  oriented=$test_root/oriented.tiff
+  "$magick" -size 4x3 xc:red -fill blue -draw 'rectangle 0,0 1,0' \
+    -orient RightTop "$oriented"
+  "$project_root/bin/imgconvert" "$oriented" -t png -o "$test_root/oriented.png" \
+    --redact 1x2+2+0 >/dev/null
+  "$magick" "$test_root/oriented.png" -depth 8 rgb:"$test_root/oriented.rgb"
+  [ "$("$magick" "$test_root/oriented.png" -format '%wx%h' info:)" = 3x4 ] || \
+    fail "redaction output has the wrong orientation"
+  python3 - "$test_root/oriented.rgb" <<'PY'
+import sys
+from pathlib import Path
+
+red = bytes((255, 0, 0))
+black = bytes(3)
+assert Path(sys.argv[1]).read_bytes() == (red * 2 + black) * 2 + red * 6
+PY
+
+  for rectangle in 2x2+5+4 1x1+0+5 0x1+1+1 1x1-1+0; do
+    if "$project_root/bin/imgconvert" "$source" -t png -o "$test_root/bad.png" \
+      --redact "$rectangle" >/dev/null 2>&1; then
+      fail "accepted invalid redaction $rectangle"
+    fi
+    [ ! -e "$test_root/bad.png" ] || fail "invalid redaction created output"
+  done
+  if "$project_root/bin/imgconvert" "$source" -t gif -o "$test_root/bad.gif" \
+    --redact 1x1+0+0 >/dev/null 2>&1; then
+    fail "accepted a redaction with non-PNG output"
+  fi
+fi
 
 printf 'All imgconvert tests passed.\n'

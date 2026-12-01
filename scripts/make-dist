@@ -33,7 +33,7 @@ cp scripts/make-dist scripts/render-homebrew-formula "$dist_dir/scripts/"
 cp packaging/homebrew/imgconvert.rb.in "$dist_dir/packaging/homebrew/"
 cp CHANGELOG.md CONTRIBUTING.md LICENSE Makefile NOTICE pyrightconfig.json README.md SECURITY.md THIRD_PARTY_NOTICES.md "$dist_dir/"
 
-tar -czf "$archive" -C dist "imgconvert-$version"
+COPYFILE_DISABLE=1 tar -czf "$archive" -C dist "imgconvert-$version"
 rm -rf "$dist_dir"
 
 printf '%s\n' "$archive"

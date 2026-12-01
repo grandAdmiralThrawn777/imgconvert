@@ -17,6 +17,9 @@ upload or network request.
   successful conversion. Output permissions default to mode 0600.
 - `--strip-metadata` removes profiles and comments (including EXIF, XMP, and
   IPTC). PNG output additionally excludes optional chunks.
+- `--redact` replaces the pixels in each selected rectangle with opaque black
+  and strips metadata from the PNG export.
+- `--sha256` reports a digest of the exact encoded bytes selected for output.
 
 ## Boundaries and limitations
 
@@ -33,6 +36,9 @@ upload or network request.
   name, location, or watermark).
 - Some structural format fields are required for a valid image and are not
   private metadata.
+- Redaction covers the specified regions of the exported first frame or page.
+  Inspect the export before sharing. The source file still contains its
+  original pixels and metadata.
 
 ## Reporting a vulnerability
 

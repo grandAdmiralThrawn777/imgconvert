@@ -7,6 +7,8 @@ and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-12-01
+
 ### Changed
 
 - Homebrew packaging now uses Python 3.15. CI explicitly tests Python 3.10
@@ -20,6 +22,14 @@ and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
 - Optional `--max-size` limit with decimal and binary units, automatic
   highest-fitting quality selection for lossy formats, and strict refusal to
   emit an oversized lossless output.
+- Repeatable `--redact` rectangles for replacing sensitive pixels in PNG
+  exports, with automatic metadata stripping.
+- Optional `--sha256` digest reporting for the final output files.
+
+### Fixed
+
+- Linux permissions tests now use a portable Python check. Compatibility
+  tests use the selected Python interpreter on both macOS and Linux.
 
 ## [0.1.0] - 2026-07-20
 
@@ -38,5 +48,6 @@ and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
 - ImageMagick 6/7 compatibility on macOS and Linux.
 - Homebrew tap formula generation and tagged-release automation.
 
-[Unreleased]: https://github.com/grandAdmiralThrawn777/imgconvert/compare/v0.1.0...HEAD
+[Unreleased]: https://github.com/grandAdmiralThrawn777/imgconvert/compare/v0.2.0...HEAD
+[0.2.0]: https://github.com/grandAdmiralThrawn777/imgconvert/releases/tag/v0.2.0
 [0.1.0]: https://github.com/grandAdmiralThrawn777/imgconvert/releases/tag/v0.1.0

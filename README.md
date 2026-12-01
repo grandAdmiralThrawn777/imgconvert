@@ -12,6 +12,8 @@ local-only interface around it.
 - macOS and Linux support
 - JPEG, PNG, WebP, AVIF, HEIC/HEIF, TIFF, GIF, BMP, and ICO
 - Explicit `--strip-metadata` privacy option
+- Solid pixel redaction for screenshots and photos exported as PNG
+- Optional SHA-256 digests for checking shared copies
 - Automatic, visually conservative `--optimize` mode
 - Optional maximum output size with `--max-size`
 - Local regular files only; URL and pseudo-protocol inputs are rejected
@@ -20,26 +22,26 @@ local-only interface around it.
 
 ## Install
 
-### Homebrew (local checkout)
-
-Until a public release URL and tap exist:
-
-```sh
-brew install imagemagick python@3.15
-make install PREFIX="$(brew --prefix)"
-```
-
-After the repository is published as a Homebrew tap:
+### Homebrew
 
 ```sh
 brew tap grandAdmiralThrawn777/tap
 brew install grandAdmiralThrawn777/tap/imgconvert
 ```
 
-### Linux without Homebrew
+### From a GitHub release
+
+Download the source archive and checksum file from
+[GitHub Releases](https://github.com/grandAdmiralThrawn777/imgconvert/releases/latest).
+Verify the archive in the download directory.
+
+```sh
+sha256sum -c imgconvert-SHA256SUMS.txt     # Linux
+shasum -a 256 -c imgconvert-SHA256SUMS.txt # macOS
+```
 
 Install Python 3.10 or newer and ImageMagick with the system package manager,
-then:
+then extract the verified archive and run this from the extracted directory.
 
 ```sh
 sudo make install PREFIX=/usr/local
@@ -61,6 +63,7 @@ imgconvert photo.tiff -t webp -q 90
 imgconvert large.png -t png --optimize
 imgconvert upload.png -t webp --max-size 10MB
 imgconvert one.png two.png -t avif -o converted/ --strip-metadata
+imgconvert screenshot.png -t png -o share.png --redact 240x40+20+80 --sha256
 ```
 
 The original command style is preserved: one or more input images followed by
@@ -95,6 +98,16 @@ and other nonessential profiles. Removing an ICC color profile can cause colors
 to look slightly different in color-managed software. EXIF orientation is
 applied to the pixels before it is removed, preserving the displayed rotation.
 
+`--redact WIDTHxHEIGHT+X+Y` replaces a rectangle with opaque black pixels.
+Measure from the top-left corner of the image after orientation is applied.
+Repeat the flag to cover multiple regions. Every rectangle must fit within
+the image. Redaction exports the first frame or page to PNG and automatically
+strips metadata. Open the exported PNG to check the covered areas before sharing.
+
+`--sha256` reports a digest of each finished file, including when an optimized
+version is selected. Compare it with a digest from a trusted source to check
+that a shared copy has the same bytes.
+
 See [SECURITY.md](SECURITY.md) for the exact offline threat model and limits.
 
 ## Test
@@ -106,21 +119,20 @@ dependency:
 make test
 ```
 
-For an end-to-end check, install ImageMagick and convert a local sample in each
-format you intend to support.
+With ImageMagick installed, run `IMGCONVERT_TEST_REAL=1 make test` to check
+redaction against decoded pixels, metadata removal, and the reported checksum.
 
 ## Publishing the Homebrew formula
 
-The included formula template becomes installable after the project has a
-public release URL. First publish the source repository and tag `v0.1.0`, then
-download that tag's archive and calculate its SHA-256. Generate the formula:
+Push a version tag that matches `imgconvert --version` to trigger the GitHub
+release workflow. Download the attached source archive and verify its SHA-256
+before generating the tap formula. For example, for version 0.2.0:
 
 ```sh
-make dist
 ./scripts/render-homebrew-formula \
-  0.1.0 \
+  0.2.0 \
   https://github.com/grandAdmiralThrawn777/imgconvert \
-  https://github.com/grandAdmiralThrawn777/imgconvert/archive/refs/tags/v0.1.0.tar.gz \
+  https://github.com/grandAdmiralThrawn777/imgconvert/releases/download/v0.2.0/imgconvert-0.2.0.tar.gz \
   SHA256_FROM_THE_RELEASE \
   Apache-2.0
 ```
@@ -144,17 +156,3 @@ modified, and redistributed under that license's terms. Runtime dependencies
 are installed separately; see [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
 
 Copyright 2026 Finley Burns.
-
-## Publish to your GitHub account
-
-The repository is prepared for the authenticated GitHub account
-`grandAdmiralThrawn777`. To create and publish the public repository with the
-GitHub CLI, run:
-
-```sh
-gh repo create imgconvert --public --source=. --remote=origin --push
-git push origin v0.1.0
-```
-
-Pushing the version tag runs the release workflow, which tests the CLI and
-attaches a source archive plus its SHA-256 checksum to the GitHub release.

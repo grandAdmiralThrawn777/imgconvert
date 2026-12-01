@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 class Imgconvert < Formula
-  desc "Local-only image format converter with metadata stripping"
+  desc "Local image converter with metadata stripping and pixel redaction"
   homepage "@HOMEPAGE@"
   url "@URL@"
   version "@VERSION@"
@@ -29,6 +29,6 @@ class Imgconvert < Formula
 
   test do
     assert_match "imgconvert #{version}", shell_output("#{bin}/imgconvert --version")
-    assert_match "--strip-metadata", shell_output("#{bin}/imgconvert --help")
+    assert_match "--redact", shell_output("#{bin}/imgconvert --help")
   end
 end

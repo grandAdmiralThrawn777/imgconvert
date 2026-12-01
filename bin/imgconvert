@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import argparse
 import functools
+import hashlib
 import os
 import re
 import shutil
@@ -29,7 +30,7 @@ from dataclasses import dataclass
 from decimal import Decimal
 from pathlib import Path
 
-VERSION = "0.1.0"
+VERSION = "0.2.0"
 
 FORMAT_CODERS = {
     "avif": "AVIF",
@@ -78,10 +79,39 @@ class SizeLimit:
 
 
 @dataclass(frozen=True)
+class Redaction:
+    x: int
+    y: int
+    width: int
+    height: int
+
+    def draw_instruction(self) -> str:
+        if self.width == self.height == 1:
+            return f"point {self.x},{self.y}"
+        return (
+            f"rectangle {self.x},{self.y} "
+            f"{self.x + self.width - 1},{self.y + self.height - 1}"
+        )
+
+
+@dataclass(frozen=True)
 class ConversionResult:
     standard_size: int
     selected_size: int
     selected_quality: int
+    sha256: str | None
+
+
+def parse_redaction(value: str) -> Redaction:
+    match = re.fullmatch(
+        r"([0-9]{1,9})x([0-9]{1,9})\+([0-9]{1,9})\+([0-9]{1,9})", value
+    )
+    if match is None:
+        raise argparse.ArgumentTypeError("redaction must look like WIDTHxHEIGHT+X+Y")
+    width, height, x, y = (int(part) for part in match.groups())
+    if width == 0 or height == 0:
+        raise argparse.ArgumentTypeError("redaction width and height must be positive")
+    return Redaction(x, y, width, height)
 
 
 def parse_size_limit(value: str) -> SizeLimit:
@@ -140,6 +170,20 @@ def parse_args() -> argparse.Namespace:
         "--strip-metadata",
         action="store_true",
         help="Remove EXIF, XMP, IPTC, comments, and other optional profiles.",
+    )
+    parser.add_argument(
+        "--redact",
+        action="append",
+        type=parse_redaction,
+        default=[],
+        metavar="WIDTHxHEIGHT+X+Y",
+        help="Black out a pixel rectangle in the first frame or page. "
+        "Repeat for multiple rectangles. Requires PNG output and strips metadata.",
+    )
+    parser.add_argument(
+        "--sha256",
+        action="store_true",
+        help="Include the SHA-256 digest of each output in the conversion report.",
     )
     parser.add_argument(
         "--optimize",
@@ -303,15 +347,15 @@ def optimization_options(output_coder: str) -> list[str]:
     return []
 
 
-def run_command(command: list[str], environment: dict[str, str]) -> None:
+def run_command(command: list[str], environment: dict[str, str]) -> str:
     try:
-        subprocess.run(  # noqa: S603 - fixed argv structure, no shell
+        return subprocess.run(  # noqa: S603 - fixed argv structure, no shell
             command,
             check=True,
             capture_output=True,
             text=True,
             env=environment,
-        )
+        ).stdout
     except subprocess.CalledProcessError as exc:
         detail = exc.stderr.strip() or exc.stdout.strip() or str(exc)
         raise RuntimeError(detail) from exc
@@ -325,10 +369,12 @@ def run_magick(
     optimized_quality: int,
     background: str,
     strip_metadata: bool,
+    redactions: list[Redaction],
+    checksum: bool,
     optimize: bool,
     max_size: int | None,
     force: bool,
-) -> ConversionResult | None:
+) -> ConversionResult:
     magick = imagemagick_command()
 
     input_coder = coder_for_path(source)
@@ -360,16 +406,54 @@ def run_magick(
             command_prefix.extend(["-auto-orient", "-orient", "Undefined", "-strip"])
             if output_coder == "PNG":
                 command_prefix.extend(["-define", "png:exclude-chunk=all"])
+        if redactions:
+            command_prefix.extend(
+                [
+                    "+repage",
+                    "+clip",
+                    "-format",
+                    "%w %h\n",
+                    "-write",
+                    "info:-",
+                    "+format",
+                    "-fill",
+                    "black",
+                    "-stroke",
+                    "none",
+                    "+antialias",
+                ]
+            )
+            for region in redactions:
+                command_prefix.extend(["-draw", region.draw_instruction()])
 
         environment = os.environ.copy()
         environment["MAGICK_TEMPORARY_PATH"] = str(scratch_dir)
+
+        def encode(command: list[str]) -> None:
+            dimensions = run_command(command, environment)
+            if not redactions:
+                return
+            match = re.fullmatch(r"([0-9]+) ([0-9]+)\s*", dimensions)
+            if match is None:
+                raise RuntimeError(
+                    "Could not confirm the dimensions of the redacted image."
+                )
+            width, height = (int(part) for part in match.groups())
+            for region in redactions:
+                if region.x + region.width > width or region.y + region.height > height:
+                    raise RuntimeError(
+                        f"Redaction {region.width}x{region.height}"
+                        f"+{region.x}+{region.y} extends outside "
+                        f"the {width}x{height} image."
+                    )
+
         standard_command = [
             *command_prefix,
             "-quality",
             str(quality),
             f"{output_coder}:{temporary_output}",
         ]
-        run_command(standard_command, environment)
+        encode(standard_command)
 
         if not temporary_output.is_file() or temporary_output.stat().st_size == 0:
             raise RuntimeError("Converted output was not created.")
@@ -394,7 +478,7 @@ def run_magick(
                 ]
             )
             try:
-                run_command(optimized_command, environment)
+                encode(optimized_command)
             except RuntimeError:
                 if not fallback_to_standard:
                     return None
@@ -406,7 +490,7 @@ def run_magick(
                     f"{output_coder}:{candidate_output}",
                 ]
                 try:
-                    run_command(fallback_command, environment)
+                    encode(fallback_command)
                 except RuntimeError:
                     return None
 
@@ -487,6 +571,14 @@ def run_magick(
                     "at quality 1 without resizing; choose a larger maximum"
                 )
 
+        digest = None
+        if checksum:
+            hasher = hashlib.sha256()
+            with selected_output.open("rb") as output_file:
+                for chunk in iter(lambda: output_file.read(1024 * 1024), b""):
+                    hasher.update(chunk)
+            digest = hasher.hexdigest()
+
         if force:
             os.replace(selected_output, output)
         else:
@@ -501,13 +593,7 @@ def run_magick(
                 ) from exc
             selected_output.unlink()
 
-        if optimize or max_size is not None:
-            return ConversionResult(
-                standard_size=standard_size,
-                selected_size=selected_size,
-                selected_quality=selected_quality,
-            )
-        return None
+        return ConversionResult(standard_size, selected_size, selected_quality, digest)
 
 
 def format_byte_count(size: int) -> str:
@@ -521,6 +607,10 @@ def format_byte_count(size: int) -> str:
 def main() -> int:
     args = parse_args()
     image_format = normalize_format(args.to)
+    redactions: list[Redaction] = args.redact
+    if redactions and image_format != "png":
+        raise SystemExit("--redact requires PNG output (--to png).")
+    strip_metadata = args.strip_metadata or bool(redactions)
     if args.quality is not None and not 1 <= args.quality <= 100:
         raise SystemExit("--quality must be between 1 and 100.")
     quality = args.quality if args.quality is not None else 90
@@ -560,14 +650,16 @@ def main() -> int:
             args.force,
         )
         try:
-            optimization_result = run_magick(
+            result = run_magick(
                 source,
                 target,
                 image_format,
                 quality,
                 optimized_quality,
                 args.background,
-                args.strip_metadata,
+                strip_metadata,
+                redactions,
+                args.sha256,
                 args.optimize,
                 args.max_size.bytes if args.max_size is not None else None,
                 args.force,
@@ -578,26 +670,27 @@ def main() -> int:
             continue
 
         notes: list[str] = []
-        if args.strip_metadata:
+        if strip_metadata:
             notes.append("metadata stripped")
-        if optimization_result is not None:
-            saved = (
-                optimization_result.standard_size - optimization_result.selected_size
-            )
-            if args.optimize and saved:
-                percentage = saved / optimization_result.standard_size * 100
+        if redactions:
+            notes.append(f"redactions applied: {len(redactions)}")
+        if args.optimize:
+            saved = result.standard_size - result.selected_size
+            if saved:
+                percentage = saved / result.standard_size * 100
                 notes.append(
                     f"optimized: saved {format_byte_count(saved)} ({percentage:.1f}%)"
                 )
-            elif args.optimize:
+            else:
                 notes.append("optimized: standard encoding was already smallest")
-            if args.max_size is not None:
-                notes.append(
-                    "max-size: "
-                    f"{format_byte_count(optimization_result.selected_size)} / "
-                    f"{args.max_size.label}; quality "
-                    f"{optimization_result.selected_quality}"
-                )
+        if args.max_size is not None:
+            notes.append(
+                "max-size: "
+                f"{format_byte_count(result.selected_size)} / "
+                f"{args.max_size.label}; quality {result.selected_quality}"
+            )
+        if result.sha256 is not None:
+            notes.append(f"SHA-256: {result.sha256}")
         suffix = f" ({'; '.join(notes)})" if notes else ""
         print(f"{source} -> {target}{suffix}")
 
