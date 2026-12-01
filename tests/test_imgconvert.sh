@@ -197,7 +197,9 @@ PY
 
 # Linux distributions with ImageMagick 6 expose `convert` instead of `magick`.
 mv "$fake_bin/magick" "$fake_bin/convert"
-"$project_root/bin/imgconvert" "$input" -t ico -o "$test_root/fallback.ico" >/dev/null
+ln -s "$(command -v grep)" "$fake_bin/grep"
+PATH=$fake_bin "$project_root/bin/imgconvert" "$input" -t ico \
+  -o "$test_root/fallback.ico" >/dev/null
 [ -s "$test_root/fallback.ico" ] || fail "ImageMagick 6 command fallback failed"
 
 if [ "${IMGCONVERT_TEST_REAL:-0}" = 1 ]; then
