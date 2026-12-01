@@ -12,7 +12,10 @@ local-only interface around it.
 - macOS and Linux support
 - JPEG, PNG, WebP, AVIF, HEIC/HEIF, TIFF, GIF, BMP, and ICO
 - Explicit `--strip-metadata` privacy option
-- Solid pixel redaction for screenshots and photos exported as PNG
+- Metadata presence inspection and verification before publishing
+- Random 128-bit output filenames with atomic collision handling
+- Solid pixel redaction on auto-oriented images and preserved frames
+- Configurable ImageMagick resource limits and subprocess timeouts
 - Optional SHA-256 digests for checking shared copies
 - Automatic, visually conservative `--optimize` mode
 - Optional maximum output size with `--max-size`
@@ -63,7 +66,10 @@ imgconvert photo.tiff -t webp -q 90
 imgconvert large.png -t png --optimize
 imgconvert upload.png -t webp --max-size 10MB
 imgconvert one.png two.png -t avif -o converted/ --strip-metadata
-imgconvert screenshot.png -t png -o share.png --redact 240x40+20+80 --sha256
+imgconvert screenshot.png -t png -o share.png --redact 240x40+20+80 --verify-metadata --sha256
+imgconvert photo.jpg scan.tiff --inspect-metadata
+imgconvert photo.jpg -t png --strip-metadata --verify-metadata --random-name
+imgconvert large.tiff -t webp --limit memory=128MiB --limit time=60
 ```
 
 The original command style is preserved: one or more input images followed by
@@ -92,7 +98,7 @@ ICO cannot meet the limit through lossless compression alone, conversion fails
 without creating an oversized output. `--max-size` can be combined with
 `--optimize`, `--quality`, and `--strip-metadata`.
 
-Metadata is not stripped unless `--strip-metadata` is present. The option
+Metadata is not stripped unless `--strip-metadata` or `--redact` is present. The option
 removes EXIF (including GPS/camera fields), XMP, IPTC, comments, color profiles,
 and other nonessential profiles. Removing an ICC color profile can cause colors
 to look slightly different in color-managed software. EXIF orientation is
@@ -101,8 +107,54 @@ applied to the pixels before it is removed, preserving the displayed rotation.
 `--redact WIDTHxHEIGHT+X+Y` replaces a rectangle with opaque black pixels.
 Measure from the top-left corner of the image after orientation is applied.
 Repeat the flag to cover multiple regions. Every rectangle must fit within
-the image. Redaction exports the first frame or page to PNG and automatically
-strips metadata. Open the exported PNG to check the covered areas before sharing.
+every exported frame. Redaction automatically strips metadata, including embedded
+EXIF thumbnails that could contain unredacted pixels. GIF, WebP, and TIFF sequences
+are coalesced into displayed frames before redaction; other outputs use the first
+frame or page. The rectangles are drawn before encoding. Lossy encoding can change
+pixel values around their edges; use PNG for exact black pixels. Open the exported
+image and review every frame before sharing.
+
+`--inspect-metadata` is a standalone mode: omit `--to` and all conversion-only
+flags (output, force, quality, background, stripping, verification, random names,
+redaction, checksums, optimization, and maximum size). It creates no output files.
+It prints each frame's format, dimensions and orientation, the total frame count,
+and aggregate presence indicators for EXIF, GPS, XMP, IPTC, ICC, and comments.
+Raw property values, including GPS coordinates and comment text, are never printed.
+Inspection uses `magick identify` or ImageMagick 6's separate `identify` command.
+`--limit` and `--backend` are accepted in inspection mode.
+
+`--verify-metadata` requires `--strip-metadata` or `--redact`. It inspects every
+frame of the selected temporary output, including optimized and maximum-size
+candidates, before publishing. Recognized private properties, any remaining
+profile, or an inspection failure prevent publication. An existing destination
+is preserved on verification failure, even with `--force`. This is a check of
+what ImageMagick recognizes, not a comprehensive forensic sanitization guarantee.
+
+`--random-name` uses `secrets.token_hex(16)` plus the target extension (32 lowercase
+hex digits representing 128 random bits). The default directory is beside each
+input; an explicit `--output` must be an existing directory. `--force` is rejected.
+Publication uses an atomic hard link and retries collisions up to 128 times without
+replacing existing files. The conversion report includes the final path. Random
+names do not hide the image contents or the input paths printed in the report.
+
+`--limit NAME=VALUE` is repeatable; the last value for a name wins. All conversion
+and inspection commands receive these defaults:
+
+| Name | Default | Accepted values |
+| --- | --- | --- |
+| memory | 256MiB | Positive integer bytes or KB/MB/GB/KiB/MiB/GiB |
+| map | 512MiB | Same as memory |
+| disk | 1GiB | Same as memory |
+| width | 32768 | Positive integer pixels |
+| height | 32768 | Positive integer pixels |
+| frames | 256 | Positive integer frame count (ImageMagick `list-length`) |
+| time | 120 | Positive integer seconds |
+
+The time limit also bounds each conversion or inspection subprocess. Optimization
+and metadata checks can run several subprocesses, so this is not a whole-job
+deadline. Limits complement ImageMagick's system policy; they do not provide an OS
+sandbox or guarantee limits on external delegates. The backend must support these
+resource names; an unsupported limit fails the operation.
 
 `--sha256` reports a digest of each finished file, including when an optimized
 version is selected. Compare it with a digest from a trusted source to check
@@ -120,7 +172,8 @@ make test
 ```
 
 With ImageMagick installed, run `IMGCONVERT_TEST_REAL=1 make test` to check
-redaction against decoded pixels, metadata removal, and the reported checksum.
+redaction against decoded pixels, orientation, multi-frame handling, metadata
+inspection/removal/verification, and the reported checksum.
 
 ## Publishing the Homebrew formula
 

@@ -22,6 +22,7 @@ import functools
 import hashlib
 import os
 import re
+import secrets
 import shutil
 import subprocess
 import sys
@@ -56,6 +57,23 @@ DEFAULT_SUFFIX = {
 
 SEQUENCE_CODERS = {"GIF", "TIFF", "WEBP"}
 LOSSY_CODERS = {"AVIF", "HEIC", "JPEG", "WEBP"}
+DEFAULT_LIMITS = {
+    "memory": "256MiB",
+    "map": "512MiB",
+    "disk": "1GiB",
+    "width": "32768",
+    "height": "32768",
+    "frames": "256",
+    "time": "120",
+}
+METADATA_QUERIES = {
+    "EXIF": "%[EXIF:*]",
+    "GPS": "%[EXIF:GPS*]%[GPS:*]",
+    "XMP": "%[XMP:*]",
+    "IPTC": "%[IPTC:*]",
+    "ICC": "%[ICC:*]%[ICM:*]",
+    "comments": "%c",
+}
 
 SIZE_PATTERN = re.compile(
     r"^\s*(\d+(?:\.\d+)?)\s*(B|KB|MB|GB|KIB|MIB|GIB)?\s*$",
@@ -96,6 +114,7 @@ class Redaction:
 
 @dataclass(frozen=True)
 class ConversionResult:
+    output: Path
     standard_size: int
     selected_size: int
     selected_quality: int
@@ -128,6 +147,35 @@ def parse_size_limit(value: str) -> SizeLimit:
     return SizeLimit(bytes=size, label=value.strip())
 
 
+def parse_resource_limit(value: str) -> tuple[str, str]:
+    name, separator, amount = value.partition("=")
+    if not separator or name not in DEFAULT_LIMITS:
+        raise argparse.ArgumentTypeError(
+            "limit must be NAME=VALUE; names: " + ", ".join(DEFAULT_LIMITS)
+        )
+    if name in {"memory", "map", "disk"}:
+        if not re.fullmatch(r"[0-9]{1,18}(?:[KMG]i?B)?", amount, re.IGNORECASE):
+            raise argparse.ArgumentTypeError(
+                "storage limits need positive bytes or KB/MiB/etc."
+            )
+        size = parse_size_limit(amount).bytes
+        if size > 2**63 - 1:
+            raise argparse.ArgumentTypeError("storage limit is too large")
+        return name, str(size)
+    if not re.fullmatch(r"[0-9]{1,10}", amount) or not 1 <= int(amount) <= 2**31 - 1:
+        raise argparse.ArgumentTypeError(
+            "dimension, frame and time limits need positive integers"
+        )
+    return name, str(int(amount))
+
+
+def limit_options(limits: dict[str, str]) -> list[str]:
+    options: list[str] = []
+    for name, value in limits.items():
+        options.extend(["-limit", "list-length" if name == "frames" else name, value])
+    return options
+
+
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         description="Convert local image files without a network request or upload."
@@ -137,7 +185,6 @@ def parse_args() -> argparse.Namespace:
         "-t",
         "--to",
         "--format",
-        required=True,
         help="Output format, for example png, jpg, webp, heic, tiff, or gif.",
     )
     parser.add_argument(
@@ -163,7 +210,6 @@ def parse_args() -> argparse.Namespace:
     )
     parser.add_argument(
         "--background",
-        default="white",
         help="Background used when converting transparent images to JPEG.",
     )
     parser.add_argument(
@@ -177,8 +223,31 @@ def parse_args() -> argparse.Namespace:
         type=parse_redaction,
         default=[],
         metavar="WIDTHxHEIGHT+X+Y",
-        help="Black out a pixel rectangle in the first frame or page. "
-        "Repeat for multiple rectangles. Requires PNG output and strips metadata.",
+        help="Black out a rectangle on auto-oriented pixels in every exported frame. "
+        "Repeat for multiple rectangles. Automatically strips metadata.",
+    )
+    parser.add_argument(
+        "--inspect-metadata",
+        action="store_true",
+        help="Inspect metadata presence without converting or printing private values.",
+    )
+    parser.add_argument(
+        "--verify-metadata",
+        action="store_true",
+        help="Verify metadata removal on every output frame before publishing.",
+    )
+    parser.add_argument(
+        "--random-name",
+        action="store_true",
+        help="Use a random 128-bit filename; --output must be an existing directory.",
+    )
+    parser.add_argument(
+        "--limit",
+        action="append",
+        type=parse_resource_limit,
+        default=[],
+        metavar="NAME=VALUE",
+        help="Override a resource limit (repeatable).",
     )
     parser.add_argument(
         "--sha256",
@@ -211,7 +280,36 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "-V", "--version", action="version", version=f"imgconvert {VERSION}"
     )
-    return parser.parse_args()
+    args = parser.parse_args()
+    conversion_options = (
+        args.to is not None,
+        args.output is not None,
+        args.force,
+        args.quality is not None,
+        args.background is not None,
+        args.strip_metadata,
+        bool(args.redact),
+        args.sha256,
+        args.optimize,
+        args.max_size is not None,
+        args.verify_metadata,
+        args.random_name,
+    )
+    if args.inspect_metadata and any(conversion_options):
+        parser.error("--inspect-metadata rejects conversion-only flags")
+    if not args.inspect_metadata and args.to is None:
+        parser.error("--to is required for conversion")
+    if args.verify_metadata and not (args.strip_metadata or args.redact):
+        parser.error("--verify-metadata requires --strip-metadata or --redact")
+    if args.random_name and args.force:
+        parser.error("--random-name cannot be combined with --force")
+    if (
+        args.random_name
+        and args.output is not None
+        and not Path(args.output).expanduser().is_dir()
+    ):
+        parser.error("--random-name requires an existing --output directory")
+    return args
 
 
 def normalize_format(value: str) -> str:
@@ -289,9 +387,9 @@ def prepare_output(source: Path, output: Path, force: bool) -> Path:
     return output
 
 
-@functools.lru_cache(maxsize=1)
-def imagemagick_command() -> str:
-    for name in ("magick", "convert"):
+@functools.lru_cache(maxsize=4)
+def imagemagick_command(*, identify: bool = False, timeout: int = 5) -> str:
+    for name in ("magick", "identify" if identify else "convert"):
         executable = shutil.which(name)
         if not executable:
             continue
@@ -302,12 +400,19 @@ def imagemagick_command() -> str:
                 stdout=subprocess.PIPE,
                 stderr=subprocess.STDOUT,
                 text=True,
-                timeout=5,
+                timeout=timeout,
             ).stdout
-        except (subprocess.CalledProcessError, subprocess.TimeoutExpired):
+        except (
+            OSError,
+            UnicodeError,
+            subprocess.CalledProcessError,
+            subprocess.TimeoutExpired,
+        ):
             continue
         if "ImageMagick" in version:
             return executable
+    if identify:
+        raise RuntimeError("ImageMagick identify is required for metadata inspection.")
     raise RuntimeError(
         "ImageMagick is required (on macOS, install it with: brew install imagemagick)"
     )
@@ -347,18 +452,135 @@ def optimization_options(output_coder: str) -> list[str]:
     return []
 
 
-def run_command(command: list[str], environment: dict[str, str]) -> str:
+def run_command(
+    command: list[str],
+    environment: dict[str, str],
+    timeout: int,
+    *,
+    private: bool = False,
+) -> str:
     try:
-        return subprocess.run(  # noqa: S603 - fixed argv structure, no shell
+        result = subprocess.run(  # noqa: S603 - fixed argv structure, no shell
             command,
             check=True,
             capture_output=True,
             text=True,
+            errors="replace",
             env=environment,
-        ).stdout
+            timeout=timeout,
+        )
+        if private and any(
+            'unknown image property "%[profiles]"' not in line
+            for line in result.stderr.splitlines()
+            if line.strip()
+        ):
+            raise RuntimeError(
+                "Metadata inspection could not complete without warnings."
+            )
+        return result.stdout
+    except subprocess.TimeoutExpired as exc:
+        raise RuntimeError(
+            f"ImageMagick exceeded the {timeout}-second time limit."
+        ) from exc
+    except OSError as exc:
+        raise RuntimeError("Could not execute ImageMagick.") from exc
     except subprocess.CalledProcessError as exc:
+        if private:
+            raise RuntimeError("Metadata inspection failed.") from exc
         detail = exc.stderr.strip() or exc.stdout.strip() or str(exc)
         raise RuntimeError(detail) from exc
+
+
+@dataclass(frozen=True)
+class Metadata:
+    frames: list[tuple[str, int, int, str]]
+    presence: dict[str, bool]
+    has_profiles: bool
+
+
+def inspect_metadata(
+    source: Path,
+    coder: str,
+    limits: dict[str, str],
+    environment: dict[str, str],
+) -> Metadata:
+    magick = imagemagick_command(identify=True, timeout=min(5, int(limits["time"])))
+    identify = [magick, "identify"] if Path(magick).name == "magick" else [magick]
+
+    def query(pattern: str) -> str:
+        return run_command(
+            [
+                *identify,
+                *limit_options(limits),
+                "-format",
+                pattern,
+                f"{coder}:{source}",
+            ],
+            environment,
+            int(limits["time"]),
+            private=True,
+        )
+
+    # Only these validated structural fields are printed. Property values stay
+    # internal, including on failure; never pass identify diagnostics to users.
+    structure = query("%m|%w|%h|%[orientation]\n")
+    frames: list[tuple[str, int, int, str]] = []
+    for line in structure.splitlines():
+        match = re.fullmatch(r"([A-Z0-9]+)\|([0-9]+)\|([0-9]+)\|([A-Za-z]+)", line)
+        if match is None:
+            raise RuntimeError(
+                "Metadata inspection returned invalid frame information."
+            )
+        image_format, width, height, orientation = match.groups()
+        if not 1 <= int(width) <= int(limits["width"]) or not 1 <= int(height) <= int(
+            limits["height"]
+        ):
+            raise RuntimeError("Image dimensions exceed resource limits.")
+        frames.append((image_format, int(width), int(height), orientation))
+    if not frames or len(frames) > int(limits["frames"]):
+        raise RuntimeError(
+            "Metadata inspection returned no frames or exceeded the frame limit."
+        )
+    profiles = query("%[profiles]\n").lower()
+    profile_names = set(re.findall(r"[a-z0-9]+", profiles))
+    presence = {
+        name: bool(query(pattern)) or name.lower() in profile_names
+        for name, pattern in METADATA_QUERIES.items()
+    }
+    presence["ICC"] |= "icm" in profile_names
+    presence["IPTC"] |= "8bim" in profile_names
+    return Metadata(frames, presence, bool(profiles.strip()))
+
+
+def inspect_inputs(sources: list[Path], limits: dict[str, str]) -> int:
+    failures = 0
+    for source in sources:
+        try:
+            with tempfile.TemporaryDirectory(prefix="imgconvert-inspect-") as scratch:
+                environment = os.environ.copy()
+                environment["MAGICK_TEMPORARY_PATH"] = scratch
+                metadata = inspect_metadata(
+                    source, coder_for_path(source), limits, environment
+                )
+            print(f"{source}: frame count: {len(metadata.frames)}")
+            for index, (image_format, width, height, orientation) in enumerate(
+                metadata.frames, 1
+            ):
+                print(
+                    f"  frame {index}: format: {image_format}; "
+                    f"dimensions: {width}x{height}; orientation: {orientation}"
+                )
+            print(
+                "  "
+                + "; ".join(
+                    f"{name}: {'present' if present else 'absent'}"
+                    for name, present in metadata.presence.items()
+                )
+            )
+        except (RuntimeError, OSError) as exc:  # noqa: PERF203 - batch isolation
+            failures += 1
+            print(f"Failed: {source}: {exc}", file=sys.stderr)
+    return 1 if failures else 0
 
 
 def run_magick(
@@ -374,8 +596,11 @@ def run_magick(
     optimize: bool,
     max_size: int | None,
     force: bool,
+    verify_metadata: bool,
+    random_name: bool,
+    limits: dict[str, str],
 ) -> ConversionResult:
-    magick = imagemagick_command()
+    magick = imagemagick_command(timeout=min(5, int(limits["time"])))
 
     input_coder = coder_for_path(source)
     output_coder = FORMAT_CODERS[image_format]
@@ -395,7 +620,9 @@ def run_magick(
         if output_coder not in SEQUENCE_CODERS:
             input_spec += "[0]"
 
-        command_prefix = [magick, input_spec]
+        command_prefix = [magick, *limit_options(limits), input_spec]
+        if redactions and output_coder in SEQUENCE_CODERS:
+            command_prefix.append("-coalesce")
         if output_coder == "JPEG":
             command_prefix.extend(
                 ["-background", background, "-alpha", "remove", "-alpha", "off"]
@@ -430,22 +657,29 @@ def run_magick(
         environment["MAGICK_TEMPORARY_PATH"] = str(scratch_dir)
 
         def encode(command: list[str]) -> None:
-            dimensions = run_command(command, environment)
+            dimensions = run_command(command, environment, int(limits["time"]))
             if not redactions:
                 return
-            match = re.fullmatch(r"([0-9]+) ([0-9]+)\s*", dimensions)
-            if match is None:
-                raise RuntimeError(
-                    "Could not confirm the dimensions of the redacted image."
-                )
-            width, height = (int(part) for part in match.groups())
-            for region in redactions:
-                if region.x + region.width > width or region.y + region.height > height:
+            rows = dimensions.splitlines()
+            if not rows or len(rows) > int(limits["frames"]):
+                raise RuntimeError("Could not confirm the redacted frame count.")
+            for row in rows:
+                match = re.fullmatch(r"([0-9]+) ([0-9]+)", row)
+                if match is None:
                     raise RuntimeError(
-                        f"Redaction {region.width}x{region.height}"
-                        f"+{region.x}+{region.y} extends outside "
-                        f"the {width}x{height} image."
+                        "Could not confirm the redacted image dimensions."
                     )
+                width, height = (int(part) for part in match.groups())
+                for region in redactions:
+                    if (
+                        region.x + region.width > width
+                        or region.y + region.height > height
+                    ):
+                        raise RuntimeError(
+                            f"Redaction {region.width}x{region.height}"
+                            f"+{region.x}+{region.y} extends outside "
+                            f"the {width}x{height} image."
+                        )
 
         standard_command = [
             *command_prefix,
@@ -571,6 +805,15 @@ def run_magick(
                     "at quality 1 without resizing; choose a larger maximum"
                 )
 
+        if verify_metadata:
+            metadata = inspect_metadata(
+                selected_output, output_coder, limits, environment
+            )
+            if metadata.has_profiles or any(metadata.presence.values()):
+                raise RuntimeError(
+                    "Metadata verification failed: private metadata or profiles remain."
+                )
+
         digest = None
         if checksum:
             hasher = hashlib.sha256()
@@ -579,7 +822,19 @@ def run_magick(
                     hasher.update(chunk)
             digest = hasher.hexdigest()
 
-        if force:
+        if random_name:
+            for _ in range(128):
+                try:
+                    os.link(selected_output, output)
+                    break
+                except FileExistsError:
+                    output = output.with_name(
+                        secrets.token_hex(16) + suffix_for(image_format)
+                    )
+            else:
+                raise RuntimeError("Could not allocate a unique random output name.")
+            selected_output.unlink()
+        elif force:
             os.replace(selected_output, output)
         else:
             # A hard link is an atomic no-overwrite operation on macOS/Linux.
@@ -593,7 +848,9 @@ def run_magick(
                 ) from exc
             selected_output.unlink()
 
-        return ConversionResult(standard_size, selected_size, selected_quality, digest)
+        return ConversionResult(
+            output, standard_size, selected_size, selected_quality, digest
+        )
 
 
 def format_byte_count(size: int) -> str:
@@ -606,10 +863,16 @@ def format_byte_count(size: int) -> str:
 
 def main() -> int:
     args = parse_args()
+    limits = DEFAULT_LIMITS.copy()
+    overrides: list[tuple[str, str]] = args.limit
+    limits.update(overrides)
+    # New output files and all inspection/conversion scratch data are private.
+    os.umask(0o077)
+    sources = [resolve_input(path) for path in args.images]
+    if args.inspect_metadata:
+        return inspect_inputs(sources, limits)
     image_format = normalize_format(args.to)
     redactions: list[Redaction] = args.redact
-    if redactions and image_format != "png":
-        raise SystemExit("--redact requires PNG output (--to png).")
     strip_metadata = args.strip_metadata or bool(redactions)
     if args.quality is not None and not 1 <= args.quality <= 100:
         raise SystemExit("--quality must be between 1 and 100.")
@@ -625,10 +888,6 @@ def main() -> int:
         # subsampling at quality 90 in ImageMagick).
         optimized_quality = 85
 
-    # New output files and all conversion scratch data are private by default.
-    os.umask(0o077)
-
-    sources = [resolve_input(path) for path in args.images]
     output_arg: str | None = args.output
     if len(sources) > 1 and output_arg is not None:
         requested_output = Path(output_arg).expanduser()
@@ -644,11 +903,17 @@ def main() -> int:
 
     failures = 0
     for source in sources:
-        target = prepare_output(
-            source,
-            output_path(source, output_arg, image_format, len(sources) > 1),
-            args.force,
-        )
+        if args.random_name:
+            directory = (
+                Path(output_arg).expanduser().resolve() if output_arg else source.parent
+            )
+            target = directory / (secrets.token_hex(16) + suffix_for(image_format))
+        else:
+            target = prepare_output(
+                source,
+                output_path(source, output_arg, image_format, len(sources) > 1),
+                args.force,
+            )
         try:
             result = run_magick(
                 source,
@@ -656,15 +921,18 @@ def main() -> int:
                 image_format,
                 quality,
                 optimized_quality,
-                args.background,
+                args.background or "white",
                 strip_metadata,
                 redactions,
                 args.sha256,
                 args.optimize,
                 args.max_size.bytes if args.max_size is not None else None,
                 args.force,
+                args.verify_metadata,
+                args.random_name,
+                limits,
             )
-        except RuntimeError as exc:
+        except (RuntimeError, OSError) as exc:
             failures += 1
             print(f"Failed: {source}: {exc}", file=sys.stderr)
             continue
@@ -672,6 +940,8 @@ def main() -> int:
         notes: list[str] = []
         if strip_metadata:
             notes.append("metadata stripped")
+        if args.verify_metadata:
+            notes.append("metadata verified")
         if redactions:
             notes.append(f"redactions applied: {len(redactions)}")
         if args.optimize:
@@ -692,7 +962,7 @@ def main() -> int:
         if result.sha256 is not None:
             notes.append(f"SHA-256: {result.sha256}")
         suffix = f" ({'; '.join(notes)})" if notes else ""
-        print(f"{source} -> {target}{suffix}")
+        print(f"{source} -> {result.output}{suffix}")
 
     return 1 if failures else 0
 

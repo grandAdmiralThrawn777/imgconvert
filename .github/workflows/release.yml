@@ -19,7 +19,11 @@ jobs:
       - name: Verify tag matches the CLI version
         run: |
           version=$(python3 bin/imgconvert --version)
-          test "$GITHUB_REF_NAME" = "v${version#imgconvert }"
+          expected="v${version#imgconvert }"
+          if [ "$GITHUB_REF_NAME" != "$expected" ]; then
+            printf 'Tag %s does not match CLI VERSION %s\n' "$GITHUB_REF_NAME" "$expected" >&2
+            exit 1
+          fi
       - name: Install Ruff
         run: python3 -m pip install --disable-pip-version-check ruff==0.15.22
       - name: Run static analysis
@@ -29,9 +33,20 @@ jobs:
           npx --yes pyright@1.1.411 --project pyrightconfig.json
           shellcheck tests/test_imgconvert.sh scripts/make-dist scripts/render-homebrew-formula
       - name: Test
-        run: make test
+        run: |
+          python3 -m py_compile bin/imgconvert
+          make test
+      - name: Install ImageMagick
+        run: sudo apt-get update && sudo apt-get install -y imagemagick
+      - name: Verify pixels and metadata with ImageMagick
+        run: IMGCONVERT_TEST_REAL=1 make test
       - name: Build source archive
         run: make dist
+      - name: Test packaged source
+        run: |
+          mkdir archive-test
+          tar -xzf "dist/imgconvert-${GITHUB_REF_NAME#v}.tar.gz" -C archive-test
+          make -C "archive-test/imgconvert-${GITHUB_REF_NAME#v}" test
       - name: Create checksum
         run: |
           cd dist

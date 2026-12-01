@@ -22,13 +22,21 @@ and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
 - Optional `--max-size` limit with decimal and binary units, automatic
   highest-fitting quality selection for lossy formats, and strict refusal to
   emit an oversized lossless output.
-- Repeatable `--redact` rectangles for replacing sensitive pixels in PNG
-  exports, with automatic metadata stripping.
+- Standalone `--inspect-metadata` with per-frame structural information and
+  EXIF/GPS/XMP/IPTC/ICC/comment presence indicators without raw private values.
+- `--verify-metadata` checks every selected output frame before publication and
+  fails closed on retained properties/profiles or inspection errors.
+- `--random-name` generates cryptographic 128-bit names with atomic collision
+  retries and rejects overwrite/file-output combinations.
+- Repeatable `--redact` rectangles on auto-oriented pixels across supported
+  output formats and preserved frames, with automatic metadata stripping.
+- Repeatable whitelisted `--limit` overrides and conservative resource defaults,
+  including per-subprocess timeouts.
 - Optional `--sha256` digest reporting for the final output files.
 
 ### Fixed
 
-- Linux permissions tests now use a portable Python check. Compatibility
+- Linux permissions tests try GNU `stat -c` before BSD `stat -f`. Compatibility
   tests use the selected Python interpreter on both macOS and Linux.
 
 ## [0.1.0] - 2026-07-20

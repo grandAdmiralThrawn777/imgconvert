@@ -42,12 +42,23 @@ jobs:
         run: python3 -m py_compile bin/imgconvert
       - name: Run tests
         run: make test
-      - name: Install ImageMagick for pixel checks
-        if: matrix.os == 'ubuntu-latest' && matrix.python == '3.15'
+      - name: Install ImageMagick for privacy checks
+        if: matrix.os == 'ubuntu-latest'
         run: sudo apt-get update && sudo apt-get install -y imagemagick
-      - name: Verify redaction with ImageMagick
-        if: matrix.os == 'ubuntu-latest' && matrix.python == '3.15'
+      - name: Verify pixels and metadata with ImageMagick
+        if: matrix.os == 'ubuntu-latest'
         run: IMGCONVERT_TEST_REAL=1 make test
+
+  source-archive:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+      - name: Build and test the source archive
+        run: |
+          make dist
+          mkdir archive-test
+          tar -xzf dist/imgconvert-*.tar.gz -C archive-test
+          make -C archive-test/imgconvert-* test
 
   windows-smoke:
     runs-on: windows-latest

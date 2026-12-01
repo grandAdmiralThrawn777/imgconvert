@@ -18,7 +18,18 @@ upload or network request.
 - `--strip-metadata` removes profiles and comments (including EXIF, XMP, and
   IPTC). PNG output additionally excludes optional chunks.
 - `--redact` replaces the pixels in each selected rectangle with opaque black
-  and strips metadata from the PNG export.
+  before encoding and strips metadata, including embedded EXIF thumbnails.
+  Rectangles apply after auto-orientation to every exported frame.
+- `--inspect-metadata` prints validated structural fields and metadata presence,
+  never raw GPS or comment values. Inspection errors omit backend diagnostics
+  that could contain private values.
+- `--verify-metadata` checks the selected temporary output across all frames and
+  refuses publication if recognized private properties or any profiles remain,
+  or inspection fails. It requires stripping or redaction.
+- `--random-name` uses 128 bits from Python's cryptographic random generator.
+  Atomic hard links prevent overwriting a colliding name; retries are bounded.
+- Conversion and inspection use explicit memory, map, disk, width, height, frame,
+  and time limits. Each subprocess also has a wall-clock timeout.
 - `--sha256` reports a digest of the exact encoded bytes selected for output.
 
 ## Boundaries and limitations
@@ -36,9 +47,23 @@ upload or network request.
   name, location, or watermark).
 - Some structural format fields are required for a valid image and are not
   private metadata.
-- Redaction covers the specified regions of the exported first frame or page.
-  Inspect the export before sharing. The source file still contains its
-  original pixels and metadata.
+- Metadata inspection and verification cover properties and profiles recognized
+  by the installed ImageMagick. They do not detect steganography, every proprietary
+  metadata field, trailing data, or visible identifying information. Profile
+  presence is reported even when its properties cannot be decoded; verification
+  rejects all remaining profiles, including unknown ones.
+- Resource limits are defense in depth, not a decoder sandbox. ImageMagick's
+  policy can impose stricter limits, and delegates may not honor all limits.
+  The subprocess timeout is per invocation, not a total optimization/batch budget;
+  it does not guarantee termination of independently spawned delegate processes.
+- Redaction covers specified regions of every exported frame (or the first frame
+  for formats that do not preserve sequences). Coalescing resolves animation
+  frame offsets before drawing. Lossy encoding can alter black pixels around
+  rectangle edges; prefer lossless PNG when exact pixels matter. Inspect all
+  exported frames before sharing. Original files retain their pixels and metadata.
+- Random filenames do not anonymize pixels, directories, filesystem timestamps,
+  logs, or the source paths included in the CLI report. SHA-256 checks bytes; it
+  does not prove authenticity, anonymity, or successful redaction.
 
 ## Reporting a vulnerability
 

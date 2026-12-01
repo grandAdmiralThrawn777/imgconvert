@@ -28,7 +28,7 @@ archive=dist/imgconvert-$version.tar.gz
 rm -rf "$dist_dir"
 mkdir -p "$dist_dir/bin" "$dist_dir/tests" "$dist_dir/scripts" "$dist_dir/packaging/homebrew"
 cp bin/imgconvert "$dist_dir/bin/"
-cp tests/test_imgconvert.sh "$dist_dir/tests/"
+cp tests/test_imgconvert.sh tests/test_privacy.py "$dist_dir/tests/"
 cp scripts/make-dist scripts/render-homebrew-formula "$dist_dir/scripts/"
 cp packaging/homebrew/imgconvert.rb.in "$dist_dir/packaging/homebrew/"
 cp CHANGELOG.md CONTRIBUTING.md LICENSE Makefile NOTICE pyrightconfig.json README.md SECURITY.md THIRD_PARTY_NOTICES.md "$dist_dir/"
