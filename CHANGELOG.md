@@ -7,6 +7,13 @@ and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
 
 ## [Unreleased]
 
+## [0.3.1] - 2026-12-01
+
+### Fixed
+
+- Isolate fake `PATH` during the missing-`identify` test so real system
+  ImageMagick on Linux CI does not intercept the negative test.
+
 ## [0.3.0] - 2026-12-01
 
 ### Added
@@ -66,7 +73,8 @@ and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
 - ImageMagick 6/7 compatibility on macOS and Linux.
 - Homebrew tap formula generation and tagged-release automation.
 
-[Unreleased]: https://github.com/grandAdmiralThrawn777/imgconvert/compare/v0.3.0...HEAD
+[Unreleased]: https://github.com/grandAdmiralThrawn777/imgconvert/compare/v0.3.1...HEAD
+[0.3.1]: https://github.com/grandAdmiralThrawn777/imgconvert/releases/tag/v0.3.1
 [0.3.0]: https://github.com/grandAdmiralThrawn777/imgconvert/releases/tag/v0.3.0
 [0.2.0]: https://github.com/grandAdmiralThrawn777/imgconvert/releases/tag/v0.2.0
 [0.1.0]: https://github.com/grandAdmiralThrawn777/imgconvert/releases/tag/v0.1.0

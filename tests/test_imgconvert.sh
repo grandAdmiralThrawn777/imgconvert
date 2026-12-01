@@ -221,7 +221,7 @@ batch_dir="$test_root/batch"
 assert_not_contains "[0]" "$MAGICK_TEST_LOG"
 
 "$project_root/bin/imgconvert" --version >"$test_root/version.txt"
-assert_contains "imgconvert 0.3.0" "$test_root/version.txt"
+assert_contains "imgconvert 0.3.1" "$test_root/version.txt"
 
 mode=$(stat -c "%a" "$output" 2>/dev/null || stat -f "%Lp" "$output")
 [ "$mode" = 600 ] || fail "expected private output permissions, got $mode"
@@ -350,16 +350,16 @@ ln -s "$(command -v grep)" "$fake_bin/grep"
 PATH=$fake_bin "$project_root/bin/imgconvert" "$input" -t ico \
   -o "$test_root/fallback.ico" >/dev/null
 [ -s "$test_root/fallback.ico" ] || fail "ImageMagick 6 command fallback failed"
-"$project_root/bin/imgconvert" "$input" --inspect-metadata >/dev/null
-"$project_root/bin/imgconvert" "$input" -t png -o "$test_root/fallback-verified.png" \
+PATH=$fake_bin "$project_root/bin/imgconvert" "$input" --inspect-metadata >/dev/null
+PATH=$fake_bin "$project_root/bin/imgconvert" "$input" -t png -o "$test_root/fallback-verified.png" \
   --strip-metadata --verify-metadata >/dev/null
 # Standalone inspection also works with only identify available.
 mv "$fake_bin/convert" "$fake_bin/identify-only"
 rm "$fake_bin/identify"
 cp "$fake_bin/identify-only" "$fake_bin/identify"
-"$project_root/bin/imgconvert" "$input" --inspect-metadata >/dev/null
+PATH=$fake_bin "$project_root/bin/imgconvert" "$input" --inspect-metadata >/dev/null
 rm "$fake_bin/identify"
-expect_failure --inspect-metadata
+PATH=$fake_bin expect_failure --inspect-metadata
 assert_contains 'identify is required' "$test_root/error.txt"
 
 if [ "${IMGCONVERT_TEST_REAL:-0}" = 1 ]; then

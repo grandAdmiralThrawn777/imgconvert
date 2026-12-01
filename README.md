@@ -179,13 +179,13 @@ inspection/removal/verification, and the reported checksum.
 
 Push a version tag that matches `imgconvert --version` to trigger the GitHub
 release workflow. Download the attached source archive and verify its SHA-256
-before generating the tap formula. For example, for version 0.3.0:
+before generating the tap formula. For example, for version 0.3.1:
 
 ```sh
 ./scripts/render-homebrew-formula \
-  0.3.0 \
+  0.3.1 \
   https://github.com/grandAdmiralThrawn777/imgconvert \
-  https://github.com/grandAdmiralThrawn777/imgconvert/releases/download/v0.3.0/imgconvert-0.3.0.tar.gz \
+  https://github.com/grandAdmiralThrawn777/imgconvert/releases/download/v0.3.1/imgconvert-0.3.1.tar.gz \
   SHA256_FROM_THE_RELEASE \
   Apache-2.0
 ```
